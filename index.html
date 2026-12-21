@@ -146,6 +146,7 @@
       getFirestore,
       doc,
       getDoc,
+      getDocs,
       setDoc,
       updateDoc,
       deleteDoc,
@@ -2113,17 +2114,29 @@
     async function seedDefaultQuizzesIfEmpty() {
       if (!db || !state.user) return;
       try {
+        // Kiểm tra cờ đã khởi tạo bộ câu hỏi mẫu hay chưa (tránh tự động tạo lại bộ mẫu mà giáo viên đã xóa)
+        const metaRef = publicDoc("settings", "app_meta");
+        const metaSnap = await getDoc(metaRef);
+        if (metaSnap.exists() && metaSnap.data().defaultQuizzesSeeded === true) {
+          return;
+        }
+
+        // Nếu ngân hàng đã có sẵn câu hỏi rồi thì chỉ đánh dấu đã khởi tạo, không tự chèn thêm bộ mẫu nữa
+        const existingSnap = await getDocs(publicCol("question_sets"));
+        if (!existingSnap.empty) {
+          await setDoc(metaRef, { defaultQuizzesSeeded: true, updatedAt: Date.now() }, { merge: true });
+          return;
+        }
+
         for (const sample of DEFAULT_QUESTION_SETS) {
           const ref = publicDoc("question_sets", sample.id);
-          const snap = await getDoc(ref);
-          if (!snap.exists()) {
-            await setDoc(ref, {
-              ...sample,
-              createdBy: state.user.uid,
-              createdAt: Date.now(),
-            });
-          }
+          await setDoc(ref, {
+            ...sample,
+            createdBy: state.user.uid,
+            createdAt: Date.now(),
+          });
         }
+        await setDoc(metaRef, { defaultQuizzesSeeded: true, seededAt: Date.now() }, { merge: true });
       } catch (err) {
         console.error("Seed default quizzes error:", err);
       }
@@ -2875,6 +2888,7 @@
               <td class="py-3 px-3 text-right whitespace-nowrap space-x-1.5">
                 <button data-view-hist="${escapeHtml(m.id)}" type="button" class="px-3 py-1.5 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold text-xs"><i class="fa-solid fa-eye mr-1"></i>Chi tiết</button>
                 <button data-exp-hist="${escapeHtml(m.id)}" type="button" class="px-3 py-1.5 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-bold text-xs"><i class="fa-solid fa-file-excel mr-1"></i>Excel</button>
+                <button data-del-hist="${escapeHtml(m.id)}" type="button" title="Xóa lịch sử trận đấu này" class="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 font-bold text-xs border border-rose-200"><i class="fa-solid fa-trash mr-1"></i>Xóa</button>
               </td>
             </tr>`
           )
@@ -2882,7 +2896,16 @@
 
         bodyHtml = `
           <div class="bg-white rounded-3xl p-5 sm:p-6 shadow-md border border-amber-100">
-            <h3 class="text-lg font-black text-slate-800 mb-4">Lịch sử các trận đấu đã tổ chức</h3>
+            <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+              <h3 class="text-lg font-black text-slate-800">Lịch sử các trận đấu đã tổ chức</h3>
+              ${
+                state.matchHistory.length > 0
+                  ? `<button id="btn-clear-all-history" type="button" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-2xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-extrabold text-xs sm:text-sm border border-rose-200 transition-colors">
+                       <i class="fa-solid fa-trash-can"></i> Xóa tất cả lịch sử (${state.matchHistory.length})
+                     </button>`
+                  : ""
+              }
+            </div>
             ${
               state.matchHistory.length === 0
                 ? '<div class="text-center py-12 text-slate-400 font-bold"><i class="fa-solid fa-clock-rotate-left text-4xl mb-3 block opacity-40"></i>Chưa có trận đấu nào được lưu.</div>'
@@ -3162,7 +3185,22 @@
             const quiz = state.questionSets.find((x) => x.id === btn.getAttribute("data-delete-quiz"));
             if (!quiz) return;
             showConfirm("Xóa bộ câu hỏi?", `Bạn có chắc muốn xóa bộ "${quiz.title}" không?`, async () => {
-              if (db) await deleteDoc(publicDoc("question_sets", quiz.id));
+              sfx.click();
+              if (!db || !state.user) {
+                state.questionSets = state.questionSets.filter((x) => x.id !== quiz.id);
+                renderCurrentView();
+                return;
+              }
+              try {
+                // Đánh dấu đã khởi tạo mẫu để bộ câu hỏi mẫu sau khi xóa sẽ không bao giờ tự hiện lại
+                await setDoc(publicDoc("settings", "app_meta"), { defaultQuizzesSeeded: true, updatedAt: Date.now() }, { merge: true });
+                await deleteDoc(publicDoc("question_sets", quiz.id));
+                state.questionSets = state.questionSets.filter((x) => x.id !== quiz.id);
+                renderCurrentView();
+              } catch (err) {
+                console.error("Delete quiz error:", err);
+                showAlert("Không thể xóa bộ câu hỏi", translateFirebaseError(err));
+              }
             });
           };
         });
@@ -3179,6 +3217,60 @@
             if (m) exportResultsExcel(m.players || [], m.quizTitle || "TranDau", m.totalQuestions || 1);
           };
         });
+        root.querySelectorAll("[data-del-hist]").forEach((btn) => {
+          btn.onclick = () => {
+            const m = state.matchHistory.find((x) => x.id === btn.getAttribute("data-del-hist"));
+            if (!m) return;
+            showConfirm(
+              "Xóa lịch sử trận đấu?",
+              `Thầy/cô có chắc muốn xóa kết quả trận "${m.quizTitle}" (PIN: ${m.pin}) không? Thao tác này không thể hoàn tác.`,
+              async () => {
+                sfx.click();
+                if (!db || !state.user) {
+                  state.matchHistory = state.matchHistory.filter((x) => x.id !== m.id);
+                  renderCurrentView();
+                  return;
+                }
+                try {
+                  await deleteDoc(publicDoc("match_history", m.id));
+                  state.matchHistory = state.matchHistory.filter((x) => x.id !== m.id);
+                  renderCurrentView();
+                } catch (err) {
+                  console.error("Delete match history error:", err);
+                  showAlert("Không thể xóa lịch sử", translateFirebaseError(err));
+                }
+              }
+            );
+          };
+        });
+        const btnClearAllHist = document.getElementById("btn-clear-all-history");
+        if (btnClearAllHist) {
+          btnClearAllHist.onclick = () => {
+            const total = state.matchHistory.length;
+            if (total === 0) return;
+            showConfirm(
+              "Xóa toàn bộ lịch sử?",
+              `Thầy/cô có chắc muốn xóa vĩnh viễn tất cả ${total} trận đấu đã lưu trong lịch sử không?`,
+              async () => {
+                sfx.click();
+                const ids = state.matchHistory.map((x) => x.id);
+                if (!db || !state.user) {
+                  state.matchHistory = [];
+                  renderCurrentView();
+                  return;
+                }
+                try {
+                  await Promise.all(ids.map((id) => deleteDoc(publicDoc("match_history", id))));
+                  state.matchHistory = [];
+                  renderCurrentView();
+                } catch (err) {
+                  console.error("Clear all match history error:", err);
+                  showAlert("Không thể xóa toàn bộ lịch sử", translateFirebaseError(err));
+                }
+              }
+            );
+          };
+        }
       }
     }
 
@@ -4961,6 +5053,141 @@
       if (lbEl) lbEl.innerHTML = renderStudentLeaderboardInnerHTML();
     }
 
+    function renderStudentRevealAnswerContent(qPub, rawAnswer, isStudentSide = false, correctAnswerRaw = "") {
+      if (!rawAnswer || !String(rawAnswer).trim()) {
+        return `<div class="py-3 text-sm font-bold text-slate-500 italic">⏰ Em chưa kịp gửi câu trả lời</div>`;
+      }
+      const type = qPub?.type || "mcq4";
+      const opts = qPub?.options || [];
+      const optImgs = qPub?.optionImages || [];
+      const letters = ["A", "B", "C", "D"];
+
+      const renderZoomableThumb = (imgStr, caption) => {
+        if (!imgStr) return "";
+        if (isImageSource(imgStr)) {
+          return `
+            <div class="w-full h-24 sm:h-28 rounded-xl bg-white p-1.5 border border-slate-200 flex items-center justify-center overflow-hidden shadow-inner">
+              <img src="${escapeHtml(imgStr)}" data-zoom-img="${escapeHtml(imgStr)}" data-zoom-caption="${escapeHtml(caption)}" title="Bấm để phóng to" class="cursor-zoom-in max-h-full max-w-full object-contain" />
+            </div>`;
+        }
+        return `<div class="text-4xl leading-none py-1">${escapeHtml(imgStr)}</div>`;
+      };
+
+      if (type === "image_choice") {
+        const matchIdx = opts.findIndex((o) => normalizeAnswer(o) === normalizeAnswer(rawAnswer));
+        const letter = matchIdx >= 0 ? letters[matchIdx] || String(matchIdx + 1) : "";
+        const { media, label } = parseImageChoiceOption(rawAnswer);
+        return `
+          <div class="flex flex-col items-center gap-2 w-full">
+            ${renderZoomableThumb(media, label || (letter ? `Phương án ${letter}` : "Hình ảnh"))}
+            <div class="flex items-center justify-center gap-1.5 flex-wrap">
+              ${letter ? `<span class="px-2 py-0.5 rounded-lg bg-slate-800 text-white font-black text-xs">${letter}</span>` : ""}
+              <span class="font-black text-base text-slate-900">${escapeHtml(label || (isImageSource(media) ? `Hình ${letter || ""}`.trim() : media))}</span>
+            </div>
+          </div>`;
+      }
+
+      if (type === "multi_select") {
+        const chosenItems = String(rawAnswer).split("||").map((s) => s.trim()).filter(Boolean);
+        const correctSet = new Set(
+          String(correctAnswerRaw || "").split("||").map((s) => normalizeAnswer(s)).filter(Boolean)
+        );
+        return `
+          <div class="space-y-2 w-full text-left">
+            ${chosenItems
+              .map((item) => {
+                const matchIdx = opts.findIndex((o) => normalizeAnswer(o) === normalizeAnswer(item));
+                const letter = matchIdx >= 0 ? letters[matchIdx] || String(matchIdx + 1) : "";
+                const imgStr = matchIdx >= 0 ? optImgs[matchIdx] || "" : "";
+                const itemOk = !isStudentSide || correctSet.has(normalizeAnswer(item));
+                const chipCls = isStudentSide
+                  ? itemOk
+                    ? "bg-emerald-50 border-emerald-300 text-emerald-900"
+                    : "bg-rose-50 border-rose-300 text-rose-900"
+                  : "bg-emerald-50 border-emerald-300 text-emerald-900";
+                const statusIcon = isStudentSide
+                  ? itemOk
+                    ? `<i class="fa-solid fa-circle-check text-emerald-600 ml-auto shrink-0"></i>`
+                    : `<i class="fa-solid fa-circle-xmark text-rose-500 ml-auto shrink-0"></i>`
+                  : `<i class="fa-solid fa-circle-check text-emerald-600 ml-auto shrink-0"></i>`;
+                return `
+                  <div class="p-2 rounded-xl border ${chipCls} flex flex-col gap-1.5">
+                    <div class="flex items-center gap-2 text-sm font-black">
+                      ${letter ? `<span class="w-6 h-6 rounded-md bg-slate-800 text-white text-xs flex items-center justify-center shrink-0">${letter}</span>` : ""}
+                      <span class="leading-snug break-words">${escapeHtml(item)}</span>
+                      ${statusIcon}
+                    </div>
+                    ${isImageSource(imgStr) ? renderZoomableThumb(imgStr, item) : ""}
+                  </div>`;
+              })
+              .join("")}
+          </div>`;
+      }
+
+      if (type === "matching") {
+        const parsePairs = (str) =>
+          String(str || "")
+            .split("||")
+            .map((seg) => {
+              const sep = seg.indexOf("=>");
+              if (sep < 0) return null;
+              return { left: seg.slice(0, sep).trim(), right: seg.slice(sep + 2).trim() };
+            })
+            .filter((p) => p && (p.left || p.right));
+
+        const pairs = parsePairs(rawAnswer);
+        if (pairs.length === 0) {
+          return `<div class="text-sm font-black text-slate-800 break-words">${escapeHtml(formatDisplayAnswer(type, rawAnswer))}</div>`;
+        }
+        const correctPairSet = new Set(
+          parsePairs(correctAnswerRaw).map((p) => `${normalizeAnswer(p.left)}=>${normalizeAnswer(p.right)}`)
+        );
+        return `
+          <div class="space-y-1.5 w-full text-left">
+            ${pairs
+              .map((p, idx) => {
+                const key = `${normalizeAnswer(p.left)}=>${normalizeAnswer(p.right)}`;
+                const pairOk = !isStudentSide || correctPairSet.has(key);
+                const rowCls = isStudentSide
+                  ? pairOk
+                    ? "bg-emerald-50 border-emerald-300 text-emerald-950"
+                    : "bg-rose-50 border-rose-300 text-rose-950"
+                  : "bg-emerald-50 border-emerald-300 text-emerald-950";
+                const icon = pairOk
+                  ? `<i class="fa-solid fa-circle-check text-emerald-600 shrink-0 mt-0.5"></i>`
+                  : `<i class="fa-solid fa-circle-xmark text-rose-500 shrink-0 mt-0.5"></i>`;
+                return `
+                  <div class="px-2.5 py-2 rounded-xl border text-xs sm:text-sm font-bold flex items-start gap-2 ${rowCls}">
+                    ${icon}
+                    <div class="leading-snug break-words">
+                      <span class="font-black">${escapeHtml(p.left)}</span>
+                      <span class="mx-1 text-slate-400">→</span>
+                      <span>${escapeHtml(p.right)}</span>
+                    </div>
+                  </div>`;
+              })
+              .join("")}
+          </div>`;
+      }
+
+      if (type === "short_answer" || type === "scramble") {
+        return `<div class="text-xl sm:text-2xl font-black tracking-wide break-words py-1">${escapeHtml(rawAnswer)}</div>`;
+      }
+
+      // Default: mcq4, mcq3, true_false
+      const matchIdx = opts.findIndex((o) => normalizeAnswer(o) === normalizeAnswer(rawAnswer));
+      const letter = matchIdx >= 0 ? letters[matchIdx] || String(matchIdx + 1) : "";
+      const imgStr = matchIdx >= 0 ? optImgs[matchIdx] || "" : "";
+      return `
+        <div class="flex flex-col items-center gap-2 w-full">
+          ${isImageSource(imgStr) ? renderZoomableThumb(imgStr, `${letter ? `Đáp án ${letter}: ` : ""}${rawAnswer}`) : ""}
+          <div class="flex items-center justify-center gap-2 flex-wrap">
+            ${letter ? `<span class="px-2.5 py-0.5 rounded-lg bg-slate-800 text-white font-black text-sm">${letter}</span>` : ""}
+            <span class="text-lg sm:text-xl font-black leading-snug break-words">${escapeHtml(rawAnswer)}</span>
+          </div>
+        </div>`;
+    }
+
     function renderStudentGameView(root, forceRedraw = false) {
       const r = state.roomData;
       const theme = THEMES[state.themeId] || THEMES.classroom;
@@ -5422,23 +5649,81 @@
 
         const feedbackHtml =
           res === "correct"
-            ? `<h3 class="text-3xl font-black text-emerald-700">CHÍNH XÁC! 🎉</h3>
-               <div class="px-5 py-2 rounded-2xl bg-emerald-500 text-white font-black text-xl shadow">+${myPlayer?.lastPointsEarned || 0} điểm</div>`
+            ? `<h3 class="text-2xl sm:text-3xl font-black text-emerald-700">CHÍNH XÁC! 🎉</h3>
+               <div class="px-5 py-1.5 rounded-2xl bg-emerald-500 text-white font-black text-lg sm:text-xl shadow">+${myPlayer?.lastPointsEarned || 0} điểm</div>`
             : res === "wrong"
-            ? `<h3 class="text-3xl font-black text-rose-600">Tiếc quá, chưa đúng rồi!</h3>
-               <p class="text-slate-600 font-bold">Cố gắng lên ở câu tiếp theo em nhé 💪</p>`
-            : `<h3 class="text-3xl font-black text-slate-700">Hết giờ mất rồi! ⏰</h3>
-               <p class="text-slate-500 font-bold">Câu sau em hãy trả lời nhanh hơn nhé!</p>`;
+            ? `<h3 class="text-2xl sm:text-3xl font-black text-rose-600">Tiếc quá, chưa đúng rồi!</h3>
+               <p class="text-slate-600 font-bold text-sm">Em hãy đối chiếu lại đáp án mình đã chọn bên dưới nhé 💪</p>`
+            : `<h3 class="text-2xl sm:text-3xl font-black text-slate-700">Hết giờ mất rồi! ⏰</h3>
+               <p class="text-slate-500 font-bold text-sm">Câu sau em hãy trả lời nhanh hơn nhé!</p>`;
+
+        const qPub = r.currentQuestionPublic || {};
+        const correctRaw = r.revealedAnswer?.correctAnswer || "";
+        const histItem = Array.isArray(myPlayer?.history)
+          ? myPlayer.history.find((h) => h.qIndex === r.currentQuestionIndex)
+          : null;
+        const studentRawAns = myAns?.answer ?? (histItem?.studentAnswer || "");
+
+        const studentCardBorder =
+          res === "correct"
+            ? "border-emerald-400 bg-white ring-2 ring-emerald-200"
+            : res === "wrong"
+            ? "border-rose-400 bg-white ring-2 ring-rose-200"
+            : "border-slate-300 bg-white";
+
+        const studentLabelCls =
+          res === "correct"
+            ? "text-emerald-700 bg-emerald-100"
+            : res === "wrong"
+            ? "text-rose-700 bg-rose-100"
+            : "text-slate-600 bg-slate-100";
+
+        const studentBadgeIcon =
+          res === "correct"
+            ? `<i class="fa-solid fa-circle-check mr-1"></i>`
+            : res === "wrong"
+            ? `<i class="fa-solid fa-circle-xmark mr-1"></i>`
+            : `<i class="fa-regular fa-clock mr-1"></i>`;
 
         stageHtml = `
-          <div class="flex-1 rounded-3xl p-6 sm:p-8 text-center shadow-xl border-4 flex flex-col items-center justify-center space-y-4 animate-pop ${boxCls}">
-            ${renderStudentAvatarSVG(myPlayer?.avatarId || state.studentAvatar, res)}
-            ${feedbackHtml}
-            <div class="bg-white px-5 py-3 rounded-2xl border border-slate-200 shadow-sm">
-              <span class="text-xs font-extrabold text-slate-500 uppercase block">Đáp án đúng là</span>
-              <span class="text-xl font-black text-emerald-700">${escapeHtml(formatDisplayAnswer(r.currentQuestionPublic?.type, r.revealedAnswer?.correctAnswer))}</span>
+          <div class="flex-1 rounded-3xl p-4 sm:p-6 text-center shadow-xl border-4 flex flex-col items-center justify-center space-y-3.5 animate-pop ${boxCls}">
+            <div class="flex flex-col sm:flex-row items-center justify-center gap-3">
+              ${renderStudentAvatarSVG(myPlayer?.avatarId || state.studentAvatar, res, "sm")}
+              <div class="space-y-1.5 text-center sm:text-left">
+                ${feedbackHtml}
+              </div>
             </div>
-            <p class="text-sm font-bold text-slate-500 pt-2">
+
+            ${
+              qPub.text
+                ? `<div class="w-full bg-white/80 px-4 py-2 rounded-2xl border border-slate-200/80 text-xs sm:text-sm font-extrabold text-slate-700">
+                     <span class="text-amber-700 mr-1">Câu ${r.currentQuestionIndex + 1}:</span>${escapeHtml(qPub.text)}
+                   </div>`
+                : ""
+            }
+
+            <!-- Đối chiếu trực tiếp câu trả lời em đã chọn và đáp án đúng -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 w-full">
+              <div class="p-3.5 rounded-2xl border-2 shadow-sm flex flex-col items-center justify-start gap-2.5 ${studentCardBorder}">
+                <span class="inline-flex items-center px-3 py-1 rounded-full text-xs font-black uppercase ${studentLabelCls}">
+                  ${studentBadgeIcon}Câu trả lời em đã chọn
+                </span>
+                <div class="w-full flex-1 flex items-center justify-center ${res === "wrong" ? "text-rose-700" : res === "correct" ? "text-emerald-700" : "text-slate-600"}">
+                  ${renderStudentRevealAnswerContent(qPub, studentRawAns, true, correctRaw)}
+                </div>
+              </div>
+
+              <div class="p-3.5 rounded-2xl border-2 border-emerald-400 bg-white shadow-sm flex flex-col items-center justify-start gap-2.5">
+                <span class="inline-flex items-center px-3 py-1 rounded-full text-xs font-black uppercase text-emerald-800 bg-emerald-100">
+                  <i class="fa-solid fa-star mr-1 text-amber-500"></i>Đáp án đúng là
+                </span>
+                <div class="w-full flex-1 flex items-center justify-center text-emerald-700">
+                  ${renderStudentRevealAnswerContent(qPub, correctRaw, false, correctRaw)}
+                </div>
+              </div>
+            </div>
+
+            <p class="text-sm font-bold text-slate-600 pt-1">
               Thứ hạng hiện tại của em: <span class="text-amber-700 font-black text-base">Hạng #${myRank} / ${state.roomPlayers.length}</span>
             </p>
           </div>`;
