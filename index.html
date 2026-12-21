@@ -85,7 +85,7 @@
             ĐẤU TRƯỜNG TRI THỨC
           </h1>
           <p class="text-[11px] font-bold text-amber-700 hidden sm:block">
-            CLASSROOM LIVE GAME • LỚP HỌC TƯƠNG TÁC THỜI GIAN THỰC
+            CLASSROOM LIVE GAME • LỚP HỌC TƯƠNG TÁC THỜI GIAN THỰC <span class="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px]">v13</span>
           </p>
         </div>
       </button>
@@ -1502,6 +1502,7 @@
       studentAvatar: "boy1",
       studentAvatarFilter: "all",
       studentSubmitting: false,
+      studentSubmittedByQ: {},
       lastRenderedStudentQKey: "",
       lastPlayedFeedbackKey: "",
       studentMultiPicks: [],
@@ -1997,6 +1998,7 @@
       state.roomData = null;
       state.roomPlayers = [];
       state.roomAnswers = [];
+      state.studentSubmittedByQ = {};
       if (!db || !state.user || !pin) return;
 
       unsubRoom = onSnapshot(
@@ -2379,6 +2381,7 @@
             questionText: question.text,
             correctAnswer: formatDisplayAnswer(question.type, question.correctAnswer),
             studentAnswer: ans ? formatDisplayAnswer(question.type, ans.answer) : null,
+            studentRawAnswer: ans ? ans.answer : null,
             isCorrect,
             resultStatus,
             points: pointsEarned,
@@ -2641,6 +2644,7 @@
       if (!cleanAns) return;
 
       state.studentSubmitting = true;
+      state.studentSubmittedByQ[`${state.currentPin}_${qIndex}`] = cleanAns;
       sfx.click();
       try {
         const myPlayer = state.roomPlayers.find((p) => p.uid === state.user.uid);
@@ -5250,6 +5254,7 @@
       let stageHtml = "";
 
       if (r.status === "lobby") {
+        state.studentSubmittedByQ = {};
         stageHtml = `
           <div class="flex-1 flex flex-col items-center justify-center bg-white/95 rounded-3xl p-8 text-center shadow-xl border-4 border-sky-200">
             <div class="mb-4">${renderStudentAvatarSVG(myPlayer?.avatarId || state.studentAvatar, "idle")}</div>
@@ -5278,13 +5283,16 @@
         let interactionHtml = "";
         if (myAns) {
           interactionHtml = `
-            <div class="flex-1 bg-sky-50 rounded-3xl p-8 border-4 border-sky-300 text-center flex flex-col items-center justify-center shadow-inner animate-pop">
-              <div class="w-16 h-16 rounded-full bg-sky-500 text-white flex items-center justify-center text-3xl mb-3 shadow-lg animate-bounce"><i class="fa-solid fa-check"></i></div>
+            <div class="flex-1 bg-sky-50 rounded-3xl p-6 sm:p-8 border-4 border-sky-300 text-center flex flex-col items-center justify-center shadow-inner animate-pop space-y-3">
+              <div class="w-14 h-14 rounded-full bg-sky-500 text-white flex items-center justify-center text-2xl shadow-lg animate-bounce"><i class="fa-solid fa-check"></i></div>
               <h4 class="text-2xl font-black text-sky-900">Đã gửi câu trả lời!</h4>
-              <p class="text-sky-700 font-bold mt-2">
-                Đáp án em chọn: <span class="bg-white px-3 py-1 rounded-xl border border-sky-200">${escapeHtml(formatDisplayAnswer(qPub.type, myAns.answer))}</span>
-              </p>
-              <p class="text-slate-500 text-sm font-semibold mt-3">Hãy chờ thầy/cô công bố đáp án đúng nhé!</p>
+              <div class="w-full max-w-md bg-white p-3.5 rounded-2xl border-2 border-sky-200 shadow-sm flex flex-col items-center gap-2">
+                <span class="px-3 py-0.5 rounded-full bg-sky-100 text-sky-800 text-xs font-black uppercase">Câu trả lời em đã chọn</span>
+                <div class="w-full flex items-center justify-center text-sky-900">
+                  ${renderStudentRevealAnswerContent(qPub, myAns.answer, false, "")}
+                </div>
+              </div>
+              <p class="text-slate-500 text-sm font-semibold">Hãy chờ thầy/cô công bố đáp án đúng nhé!</p>
             </div>`;
         } else if (r.status === "paused") {
           interactionHtml = `
@@ -5662,7 +5670,8 @@
         const histItem = Array.isArray(myPlayer?.history)
           ? myPlayer.history.find((h) => h.qIndex === r.currentQuestionIndex)
           : null;
-        const studentRawAns = myAns?.answer ?? (histItem?.studentAnswer || "");
+        const localRawAns = state.studentSubmittedByQ?.[`${state.currentPin}_${r.currentQuestionIndex}`];
+        const studentRawAns = myAns?.answer ?? localRawAns ?? histItem?.studentRawAnswer ?? histItem?.studentAnswer ?? "";
 
         const studentCardBorder =
           res === "correct"
